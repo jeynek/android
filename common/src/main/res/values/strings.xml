@@ -1483,12 +1483,6 @@
     <string name="thermostat_tile">Thermostat tile</string>
     <string name="climate_heating">Heating</string>
     <string name="climate_cooling">Cooling</string>
-    <string name="launcher">Device home screen</string>
-    <string name="launcher_option_title">Allow as home app</string>
-    <string name="launcher_option_summary">Include Home Assistant in the list of available home apps/launchers that can replace your device\'s home screen</string>
-    <string name="default_launcher_prompt">Change home app</string>
-    <string name="default_launcher_prompt_def">Open settings to choose your default home app. Currently set to %s.</string>
-    <string name="unknown_launcher_label">unknown app</string>
     <string name="open_settings">Open settings</string>
     <string name="connection_security_level_title">Remote connection security level</string>
     <string name="connection_security_level_default_summary">Only connect to the server when we are sure that connection is encrypted or you are at home</string>

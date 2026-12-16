@@ -131,24 +131,6 @@
         </activity>
 
         <!--
-        WARNING: Do not change the fully qualified name of this alias.
-        It is hardcoded in settings to enable it programmatically. Renaming it would also
-        break the app for users who set it as their default launcher when updating.
-        -->
-        <activity-alias
-            android:name="io.homeassistant.companion.android.launch.LauncherAlias"
-            android:enabled="false"
-            android:exported="true"
-            android:targetActivity="io.homeassistant.companion.android.launch.LaunchActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-
-                <category android:name="android.intent.category.HOME" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity-alias>
-
-        <!--
         Non-exported entry point that lets internal callers (currently the device controls panel)
         bring up the dashboard over the keyguard. LaunchActivity only honors
         setShowWhenLocked when the inbound intent is routed through this alias, so external apps

@@ -52,11 +52,6 @@ class SettingsPresenterImpl @Inject constructor(
         "io.homeassistant.companion.android.assist.VoiceCommandIntentActivity",
     )
 
-    private val launcherAliasComponent = ComponentName(
-        BuildConfig.APPLICATION_ID,
-        "io.homeassistant.companion.android.launch.LauncherAlias",
-    )
-
     private var suggestionFlow = MutableStateFlow<SettingsHomeSuggestion?>(null)
 
     override fun getBoolean(key: String, defValue: Boolean): Boolean = runBlocking {
@@ -71,11 +66,6 @@ class SettingsPresenterImpl @Inject constructor(
             "assist_voice_command_intent" -> {
                 val componentSetting = view.getPackageManager()?.getComponentEnabledSetting(voiceCommandAppComponent)
                 componentSetting != null && componentSetting != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            }
-            "enable_ha_launcher" -> {
-                val componentSetting = view.getPackageManager()?.getComponentEnabledSetting(launcherAliasComponent)
-                // By default it should be disabled and only shown when the user enabled it
-                componentSetting != null && componentSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
             }
             else -> throw IllegalArgumentException("No boolean found by this key: $key")
         }
@@ -101,7 +91,6 @@ class SettingsPresenterImpl @Inject constructor(
                         },
                         PackageManager.DONT_KILL_APP,
                     )
-                "enable_ha_launcher" -> enableLauncherMode(value)
                 else -> throw IllegalArgumentException("No boolean found by this key: $key")
             }
         }
@@ -212,17 +201,5 @@ class SettingsPresenterImpl @Inject constructor(
         } else if (filteredSuggestions.none { it.id == suggestionFlow.value?.id }) {
             suggestionFlow.emit(null)
         }
-    }
-
-    private fun enableLauncherMode(enable: Boolean) {
-        view.getPackageManager()?.setComponentEnabledSetting(
-            launcherAliasComponent,
-            if (enable) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            },
-            PackageManager.DONT_KILL_APP,
-        )
     }
 }
