@@ -167,9 +167,28 @@ jobs:
           apk="app/build/outputs/apk/full/release/app-full-release.apk"
           test -s "${apk}"
           build_tools="${ANDROID_HOME}/build-tools/37.0.0"
-          "${build_tools}/apksigner" verify --print-certs "${apk}" > /tmp/apksigner-verify.txt
-          grep -F "Signer #1 certificate SHA-256 digest: 6b93ca19250cdc46904eb2ba35dc638c2d3906af6ab113dfce9dbf987af32641" /tmp/apksigner-verify.txt
-          grep -F "Signer #1 certificate DN: CN=Morphe" /tmp/apksigner-verify.txt
+          if ! "${build_tools}/apksigner" verify --print-certs "${apk}" > /tmp/apksigner-verify.txt; then
+            echo "::error::apksigner verification failed"
+            cat /tmp/apksigner-verify.txt || true
+            exit 1
+          fi
+          grep -E 'certificate (DN|SHA-256 digest):' /tmp/apksigner-verify.txt
+          if ! grep -Eq 'certificate DN: CN=Morphe([, ]|$)' /tmp/apksigner-verify.txt; then
+            echo "::error::Unexpected signer certificate DN (expected CN=Morphe)"
+            exit 1
+          fi
+          mapfile -t digest_lines < <(grep -Ei 'certificate SHA-256 digest:' /tmp/apksigner-verify.txt)
+          if [ "${#digest_lines[@]}" -eq 0 ]; then
+            echo "::error::No signer certificate SHA-256 digest found"
+            exit 1
+          fi
+          for line in "${digest_lines[@]}"; do
+            digest=$(printf '%s\n' "${line}" | sed -E 's/.*certificate SHA-256 digest:[[:space:]]*//' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+            if [ "${digest}" != "6b93ca19250cdc46904eb2ba35dc638c2d3906af6ab113dfce9dbf987af32641" ]; then
+              echo "::error::Unexpected signer certificate SHA-256 digest: ${digest}"
+              exit 1
+            fi
+          done
           badging=$("${build_tools}/aapt2" dump badging "${apk}")
           package_line=$(printf '%s\n' "${badging}" | grep -m1 '^package:')
           printf '%s\n' "${package_line}"
