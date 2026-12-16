@@ -1,0 +1,310 @@
+name: Auto-follow upstream release
+
+on: # yamllint disable-line rule:truthy
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Merge upstream release, build signed APK and publish fork release (dry-run when false)"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: auto-upstream-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: home-assistant/android
+  TARGET_BRANCH: main
+
+jobs:
+  follow:
+    name: Check and merge upstream stable release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      should_build: ${{ steps.apply.outputs.should_build }}
+      build_ref: ${{ steps.apply.outputs.build_ref }}
+      upstream_version: ${{ steps.apply.outputs.upstream_version }}
+      fork_revision: ${{ steps.apply.outputs.fork_revision }}
+      release_tag: ${{ steps.apply.outputs.release_tag }}
+      upstream_tag: ${{ steps.upstream.outputs.upstream_tag }}
+    steps:
+      - name: Determine apply mode
+        id: mode
+        env:
+          APPLY_EXPR: ${{ (github.event_name == 'workflow_dispatch' && inputs.apply == true) || (github.event_name == 'schedule' && vars.AUTO_RELEASE_ENABLED == 'true') }}
+        run: |
+          if [ "${APPLY_EXPR}" = "true" ]; then
+            echo "apply=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "apply=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve latest upstream stable release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" \
+            --jq 'select(.prerelease == false and .draft == false) | .tag_name')
+          if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
+            echo "::error::Could not resolve latest stable release for ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          if ! [[ "${tag}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Latest upstream release tag '${tag}' is not a stable version tag"
+            exit 1
+          fi
+          version="${tag#v}"
+          existing_releases=$(gh release list --repo "${REPO}" --limit 200 --json tagName --jq '.[].tagName')
+          covered=$(python3 -c '
+          import re
+          import sys
+          upstream = tuple(int(part) for part in sys.argv[1].split("."))
+          for line in sys.stdin:
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-jeynek\.\d+", line.strip())
+              if match and tuple(int(part) for part in match.groups()) >= upstream:
+                  print("true")
+                  break
+          else:
+              print("false")
+          ' "${version}" <<< "${existing_releases}")
+          max_rev=0
+          while IFS= read -r existing_tag; do
+            [ -z "${existing_tag}" ] && continue
+            suffix="${existing_tag##*-jeynek.}"
+            [[ "${suffix}" =~ ^[0-9]+$ ]] || continue
+            if [ "${suffix}" -gt "${max_rev}" ]; then
+              max_rev="${suffix}"
+            fi
+          done < <(git tag --list "${version}-jeynek.*")
+          fork_revision=$((max_rev + 1))
+          echo "upstream_tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "upstream_version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "covered=${covered}" >> "${GITHUB_OUTPUT}"
+          echo "fork_revision=${fork_revision}" >> "${GITHUB_OUTPUT}"
+          echo "Latest upstream stable release: ${tag} (version ${version}); fork release already covers it: ${covered}; next fork revision: ${fork_revision}"
+
+      - name: Fetch upstream release tag
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/auto-upstream/upstream-tag"
+          git fetch --no-tags --force "https://github.com/${UPSTREAM_REPO}.git" \
+            "+refs/tags/${UPSTREAM_TAG}:${tag_ref}"
+          git rev-parse --verify "${tag_ref}^{commit}" >/dev/null
+          echo "Fetched ${UPSTREAM_REPO} tag ${UPSTREAM_TAG} into ${tag_ref}"
+
+      - name: Plan merge state
+        id: plan
+        env:
+          VERSION: ${{ steps.upstream.outputs.upstream_version }}
+          FORK_REVISION: ${{ steps.upstream.outputs.fork_revision }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/auto-upstream/upstream-tag"
+          if git merge-base --is-ancestor "${tag_ref}" HEAD; then
+            merged=true
+          else
+            merged=false
+          fi
+          release_tag="${VERSION}-jeynek.${FORK_REVISION}"
+          echo "merged=${merged}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${release_tag}" >> "${GITHUB_OUTPUT}"
+          if [ "${merged}" = "true" ]; then
+            echo "Upstream commit is already an ancestor of ${TARGET_BRANCH}; no merge needed."
+          else
+            echo "Upstream commit is not merged into ${TARGET_BRANCH} yet."
+          fi
+
+      - name: Dry run report
+        if: ${{ steps.mode.outputs.apply != 'true' }}
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream_tag }}
+          VERSION: ${{ steps.upstream.outputs.upstream_version }}
+          COVERED: ${{ steps.upstream.outputs.covered }}
+          MERGED: ${{ steps.plan.outputs.merged }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ "${COVERED}" = "true" ]; then
+            echo "Dry run: a fork release for upstream ${VERSION} (or newer) already exists; would no-op."
+          else
+            if [ "${MERGED}" = "true" ]; then
+              echo "Dry run: upstream tag ${UPSTREAM_TAG} is already contained in ${TARGET_BRANCH}; no merge commit needed."
+            else
+              echo "Dry run: would merge ${UPSTREAM_REPO} ${UPSTREAM_TAG} into ${TARGET_BRANCH} and push a [skip ci] merge commit."
+            fi
+            echo "Dry run: would build signed app-full-release.apk and publish GitHub release ${RELEASE_TAG}."
+          fi
+          echo "Dry run only; no changes were pushed, no build was started, and no release was created."
+
+      - name: Apply upstream sync
+        id: apply
+        if: ${{ steps.mode.outputs.apply == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream_tag }}
+          VERSION: ${{ steps.upstream.outputs.upstream_version }}
+          COVERED: ${{ steps.upstream.outputs.covered }}
+          FORK_REVISION: ${{ steps.upstream.outputs.fork_revision }}
+          MERGED: ${{ steps.plan.outputs.merged }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          echo "should_build=false" >> "${GITHUB_OUTPUT}"
+
+          notify_issue() {
+            local title="$1" body="$2" existing num
+            existing=$(gh issue list --repo "${REPO}" --state open --limit 100 \
+              --json title,url | jq -r --arg t "${title}" '.[] | select(.title == $t) | .url' | head -n1)
+            if [ -n "${existing}" ]; then
+              num="${existing##*/}"
+              gh issue comment "${num}" --repo "${REPO}" --body "${body}"
+            else
+              gh issue create --repo "${REPO}" --title "${title}" --body "${body}"
+            fi
+          }
+
+          if [ "${COVERED}" = "true" ]; then
+            echo "A fork release for upstream ${VERSION} (or newer) already exists; nothing to do."
+            exit 0
+          fi
+
+          tag_ref="refs/auto-upstream/upstream-tag"
+          if [ "${MERGED}" != "true" ]; then
+            echo "Merging ${UPSTREAM_REPO} ${UPSTREAM_TAG} into ${TARGET_BRANCH}."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git merge --no-ff --no-edit \
+              -m "Merge upstream release ${UPSTREAM_TAG} [skip ci]" "${tag_ref}"; then
+              conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ' || true)
+              git merge --abort || true
+              title="Auto-upstream merge conflict: ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
+              body=$(printf '%s\n' \
+                "Automatic merge of upstream release \`${UPSTREAM_TAG}\` into \`${TARGET_BRANCH}\` failed due to conflicts and was aborted." \
+                "" \
+                "- Upstream repository: ${UPSTREAM_REPO}" \
+                "- Tag: ${UPSTREAM_TAG}" \
+                "- Version: ${VERSION}" \
+                "- Run: ${RUN_URL}" \
+                "" \
+                "Conflicting files: \`${conflicts:-unknown}\`" \
+                "" \
+                "Resolve the conflicts manually on \`${TARGET_BRANCH}\`, push the merge commit with \`[skip ci]\`, then dispatch the Build and release workflow for upstream version \`${VERSION}\` with the next fork revision.")
+              notify_issue "${title}" "${body}"
+              echo "::error::Merge conflict while merging upstream ${UPSTREAM_TAG}; see created issue."
+              exit 1
+            fi
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:${TARGET_BRANCH}"; then
+                echo "Pushed merge commit $(git rev-parse HEAD) to ${TARGET_BRANCH}."
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                title="Auto-upstream push failed: ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
+                body=$(printf '%s\n' \
+                  "Failed to push the merge commit for upstream release \`${UPSTREAM_TAG}\` to \`${TARGET_BRANCH}\`." \
+                  "- Run: ${RUN_URL}")
+                notify_issue "${title}" "${body}"
+                echo "::error::Failed to push merge commit for ${UPSTREAM_TAG}"
+                exit 1
+              fi
+              echo "Push attempt ${attempt} failed; rebasing on latest origin/${TARGET_BRANCH}."
+              git fetch origin "refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+              if ! git rebase --rebase-merges "origin/${TARGET_BRANCH}"; then
+                conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ' || true)
+                git rebase --abort || true
+                title="Auto-upstream rebase failed: ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
+                body=$(printf '%s\n' \
+                  "Failed to rebase the merge commit for upstream release \`${UPSTREAM_TAG}\` onto latest \`${TARGET_BRANCH}\`." \
+                  "- Run: ${RUN_URL}" \
+                  "- Conflicting files: \`${conflicts:-unknown}\`")
+                notify_issue "${title}" "${body}"
+                echo "::error::Failed to rebase merge commit for ${UPSTREAM_TAG}"
+                exit 1
+              fi
+              sleep 5
+            done
+          else
+            echo "Upstream tag ${UPSTREAM_TAG} is already contained in ${TARGET_BRANCH}; no merge commit needed."
+          fi
+
+          build_ref=$(git rev-parse HEAD)
+          echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          echo "build_ref=${build_ref}" >> "${GITHUB_OUTPUT}"
+          echo "upstream_version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "fork_revision=${FORK_REVISION}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Ready to build fork release ${RELEASE_TAG} from ${build_ref}."
+
+  build_release:
+    name: Build and publish fork release
+    needs: follow
+    if: ${{ needs.follow.outputs.should_build == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-release.yml
+    with:
+      upstream_version: ${{ needs.follow.outputs.upstream_version }}
+      fork_revision: ${{ needs.follow.outputs.fork_revision }}
+      publish: true
+      ref: ${{ needs.follow.outputs.build_ref }}
+    secrets: inherit
+
+  report_failure:
+    name: Report build or release failure
+    needs: [follow, build_release]
+    if: ${{ failure() && needs.follow.result == 'success' && needs.follow.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPSTREAM_TAG: ${{ needs.follow.outputs.upstream_tag }}
+          UPSTREAM_VERSION: ${{ needs.follow.outputs.upstream_version }}
+          RELEASE_TAG: ${{ needs.follow.outputs.release_tag }}
+          BUILD_REF: ${{ needs.follow.outputs.build_ref }}
+          BUILD_RESULT: ${{ needs.build_release.result }}
+        run: |
+          set -euo pipefail
+          title="Auto-upstream build or release failed: upstream ${UPSTREAM_TAG}"
+          body=$(printf '%s\n' \
+            "Automatic build/release failed after handling upstream release \`${UPSTREAM_TAG}\`." \
+            "- Upstream version: ${UPSTREAM_VERSION}" \
+            "- Fork release tag: ${RELEASE_TAG}" \
+            "- Build commit: \`${BUILD_REF}\`" \
+            "- Build and release result: \`${BUILD_RESULT}\`" \
+            "- Run: ${RUN_URL}")
+          existing=$(gh issue list --repo "${REPO}" --state open --limit 100 \
+            --json title,url | jq -r --arg t "${title}" '.[] | select(.title == $t) | .url' | head -n1)
+          if [ -n "${existing}" ]; then
+            num="${existing##*/}"
+            gh issue comment "${num}" --repo "${REPO}" --body "${body}"
+          else
+            gh issue create --repo "${REPO}" --title "${title}" --body "${body}"
+          fi

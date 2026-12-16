@@ -1,0 +1,270 @@
+name: Build and release signed APK
+
+on: # yamllint disable-line rule:truthy
+  workflow_dispatch:
+    inputs:
+      upstream_version:
+        description: "Upstream version/tag to build (e.g. 2026.11.1); blank = latest upstream stable release"
+        required: false
+        default: ""
+        type: string
+      fork_revision:
+        description: "Fork release revision for this upstream version (positive integer, default 1)"
+        required: false
+        default: "1"
+        type: string
+      publish:
+        description: "Create and publish the GitHub release after a successful build"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      upstream_version:
+        description: "Upstream version/tag to build (e.g. 2026.11.1)"
+        required: false
+        default: ""
+        type: string
+      fork_revision:
+        description: "Fork release revision for this upstream version (positive integer)"
+        required: false
+        default: "1"
+        type: string
+      publish:
+        description: "Create and publish the GitHub release after a successful build"
+        required: false
+        default: true
+        type: boolean
+      ref:
+        description: "Fork git ref/SHA to build; blank = the workflow run commit"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: build-release-${{ github.repository }}-${{ inputs.upstream_version || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build signed app-full-release.apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      upstream_version: ${{ steps.meta.outputs.upstream_version }}
+      fork_version: ${{ steps.meta.outputs.fork_version }}
+      fork_revision: ${{ steps.meta.outputs.fork_revision }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      build_sha: ${{ steps.meta.outputs.build_sha }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve build metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
+          INPUT_FORK_REVISION: ${{ inputs.fork_revision }}
+        run: |
+          set -euo pipefail
+          upstream="${INPUT_UPSTREAM_VERSION:-}"
+          if [ -z "${upstream}" ]; then
+            upstream=$(gh api repos/home-assistant/android/releases/latest \
+              --jq 'select(.prerelease == false and .draft == false) | .tag_name')
+          fi
+          upstream="${upstream#v}"
+          if ! [[ "${upstream}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid upstream version '${upstream}'; expected X.Y.Z (e.g. 2026.11.1)"
+            exit 1
+          fi
+          revision="${INPUT_FORK_REVISION:-1}"
+          if ! [[ "${revision}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::Invalid fork revision '${revision}'; expected a positive integer"
+            exit 1
+          fi
+          fork_version="${upstream}-jeynek.${revision}"
+          # Same formula as upstream create-release-number: commits + non-beta tags.
+          commits=$(git rev-list --count HEAD)
+          tags=$(git tag | grep -v beta | wc -l)
+          version_code=$(( ((commits + tags) * 3) << 1 ))
+          if [ "${version_code}" -le 0 ] || [ "${version_code}" -gt 2100000000 ]; then
+            echo "::error::Computed version code ${version_code} is outside the valid Android range"
+            exit 1
+          fi
+          build_sha=$(git rev-parse HEAD)
+          echo "upstream_version=${upstream}" >> "${GITHUB_OUTPUT}"
+          echo "fork_revision=${revision}" >> "${GITHUB_OUTPUT}"
+          echo "fork_version=${fork_version}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${fork_version}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${version_code}" >> "${GITHUB_OUTPUT}"
+          echo "build_sha=${build_sha}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${fork_version} versionCode=${version_code} commits=${commits} tags=${tags} buildSha=${build_sha}"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platforms;android-37.2 build-tools;37.0.0 platform-tools ndk;29.0.14206865 cmake;4.1.2"
+          log-accepted-android-sdk-licenses: "false"
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: "25"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: Decode signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${KEYSTORE_PASSWORD}" ] || [ -z "${KEYSTORE_ALIAS}" ]; then
+            echo "::error::Missing Android signing secrets"
+            exit 1
+          fi
+          umask 077
+          keystore="${RUNNER_TEMP}/release.keystore"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${keystore}"
+          test -s "${keystore}"
+          keytool -list -keystore "${keystore}" -storetype PKCS12 \
+            -storepass:env KEYSTORE_PASSWORD -alias "${KEYSTORE_ALIAS}" >/dev/null 2>&1
+          echo "KEYSTORE_PATH=${keystore}" >> "${GITHUB_ENV}"
+
+      - name: Build signed full release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYSTORE_ALIAS_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          FORK_VERSION_NAME: ${{ steps.meta.outputs.fork_version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          cp .github/mock-google-services.json app/google-services.json
+          ./gradlew :app:assembleFullRelease --stacktrace
+
+      - name: Verify signed APK
+        env:
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          FORK_VERSION_NAME: ${{ steps.meta.outputs.fork_version }}
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/full/release/app-full-release.apk"
+          test -s "${apk}"
+          build_tools="${ANDROID_HOME}/build-tools/37.0.0"
+          "${build_tools}/apksigner" verify --print-certs "${apk}" > /tmp/apksigner-verify.txt
+          grep -F "Signer #1 certificate SHA-256 digest: 6b93ca19250cdc46904eb2ba35dc638c2d3906af6ab113dfce9dbf987af32641" /tmp/apksigner-verify.txt
+          grep -F "Signer #1 certificate DN: CN=Morphe" /tmp/apksigner-verify.txt
+          badging=$("${build_tools}/aapt2" dump badging "${apk}")
+          package_line=$(printf '%s\n' "${badging}" | grep -m1 '^package:')
+          printf '%s\n' "${package_line}"
+          grep -q "name='io.homeassistant.companion.android'" <<<"${package_line}"
+          grep -q "versionCode='${VERSION_CODE}'" <<<"${package_line}"
+          grep -q "versionName='${FORK_VERSION_NAME}-full'" <<<"${package_line}"
+          sha256sum "${apk}" | tee /tmp/apk-sha256.txt
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-full-release
+          path: app/build/outputs/apk/full/release/app-full-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: ${{ inputs.publish == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release APK artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-full-release
+          path: dist
+
+      - name: Create and publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          FORK_VERSION: ${{ needs.build.outputs.fork_version }}
+          UPSTREAM_VERSION: ${{ needs.build.outputs.upstream_version }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          BUILD_SHA: ${{ needs.build.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          apk="dist/app-full-release.apk"
+          test -s "${apk}"
+          ls -lh "${apk}"
+          sha256sum "${apk}"
+
+          if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "::error::Release ${RELEASE_TAG} already exists"
+            exit 1
+          fi
+          if gh api "repos/${REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${RELEASE_TAG} already exists"
+            exit 1
+          fi
+
+          notes=$(printf '%s\n' \
+            "Home Assistant Companion for Android fork build." \
+            "" \
+            "- Upstream version: ${UPSTREAM_VERSION}" \
+            "- Fork version: ${FORK_VERSION}" \
+            "- Version code: ${VERSION_CODE}" \
+            "- Build commit: ${BUILD_SHA}" \
+            "- Package: io.homeassistant.companion.android" \
+            "- Signer certificate SHA-256: 6b93ca19250cdc46904eb2ba35dc638c2d3906af6ab113dfce9dbf987af32641" \
+            "" \
+            "The APK is signed with the fork signing key, so it cannot be installed over the Play Store build. Uninstall the Play Store version once before installing." \
+            "" \
+            "Asset: app-full-release.apk (full flavor, signed release build)." \
+            "" \
+            "Obtainium: track https://github.com/${REPO}/releases and select the .apk asset.")
+
+          gh release create "${RELEASE_TAG}" \
+            --repo "${REPO}" \
+            --draft \
+            --target "${BUILD_SHA}" \
+            --title "Home Assistant Android ${FORK_VERSION}" \
+            --notes "${notes}"
+          gh release upload "${RELEASE_TAG}" "${apk}" --repo "${REPO}"
+
+          verified=false
+          for attempt in 1 2 3 4 5; do
+            assets=$(gh release view "${RELEASE_TAG}" --repo "${REPO}" --json isDraft,assets)
+            if printf '%s' "${assets}" | jq -e --arg apk "$(basename "${apk}")" \
+              '.isDraft == true and (.assets | length) == 1 and ([.assets[].name] == [$apk]) and ([.assets[].size > 0] | all)' >/dev/null; then
+              verified=true
+              break
+            fi
+            sleep 3
+          done
+          if [ "${verified}" != "true" ]; then
+            echo "::error::Release asset did not verify before publishing"
+            exit 1
+          fi
+
+          gh release edit "${RELEASE_TAG}" --repo "${REPO}" --draft=false
+          gh release view "${RELEASE_TAG}" --repo "${REPO}" --json isDraft,tagName,assets \
+            --jq '{isDraft, tagName, assets: [.assets[].name]}'
