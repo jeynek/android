@@ -229,9 +229,8 @@ jobs:
     if: ${{ inputs.publish == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # contents: write to create the release and upload the APK/tag.
     permissions:
-      contents: write
+      contents: write # create the release and upload the APK/tag
     steps:
       - name: Download release APK artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

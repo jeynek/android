@@ -26,11 +26,9 @@ jobs:
     name: Check and merge upstream stable release
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # contents: write to merge/push the upstream release and tag;
-    # issues: write to file the failure issue.
     permissions:
-      contents: write
-      issues: write
+      contents: write # merge and push the upstream release and tag
+      issues: write # file the failure issue
     outputs:
       should_build: ${{ steps.apply.outputs.should_build }}
       build_ref: ${{ steps.apply.outputs.build_ref }}
@@ -264,10 +262,8 @@ jobs:
     name: Build and publish fork release
     needs: follow
     if: ${{ needs.follow.outputs.should_build == 'true' }}
-    # contents: write is needed by the called build-release workflow (release + tag);
-    # other permissions are not granted here.
     permissions:
-      contents: write
+      contents: write # called workflow creates the release and tag
     uses: $/.github/workflows/build-release.yml
     with:
       upstream_version: ${{ needs.follow.outputs.upstream_version }}
@@ -285,9 +281,8 @@ jobs:
     needs: [follow, build_release]
     if: ${{ failure() && needs.follow.result == 'success' && needs.follow.outputs.should_build == 'true' }}
     runs-on: ubuntu-latest
-    # issues: write to create/update the failure issue.
     permissions:
-      issues: write
+      issues: write # create or update the failure issue
     steps:
       - name: Create or update failure issue
         env:
