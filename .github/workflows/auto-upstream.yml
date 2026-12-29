@@ -26,6 +26,8 @@ jobs:
     name: Check and merge upstream stable release
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # contents: write to merge/push the upstream release and tag;
+    # issues: write to file the failure issue.
     permissions:
       contents: write
       issues: write
@@ -262,21 +264,28 @@ jobs:
     name: Build and publish fork release
     needs: follow
     if: ${{ needs.follow.outputs.should_build == 'true' }}
+    # contents: write is needed by the called build-release workflow (release + tag);
+    # other permissions are not granted here.
     permissions:
       contents: write
-    uses: ./.github/workflows/build-release.yml
+    uses: $/.github/workflows/build-release.yml
     with:
       upstream_version: ${{ needs.follow.outputs.upstream_version }}
       fork_revision: ${{ needs.follow.outputs.fork_revision }}
       publish: true
       ref: ${{ needs.follow.outputs.build_ref }}
-    secrets: inherit
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
   report_failure:
     name: Report build or release failure
     needs: [follow, build_release]
     if: ${{ failure() && needs.follow.result == 'success' && needs.follow.outputs.should_build == 'true' }}
     runs-on: ubuntu-latest
+    # issues: write to create/update the failure issue.
     permissions:
       issues: write
     steps:

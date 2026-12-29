@@ -8,7 +8,8 @@ plugins {
 val homeAssistantAndroidPushUrl = providers.gradleProperty("homeAssistantAndroidPushUrl").get()
 val homeAssistantAndroidRateLimitUrl = providers.gradleProperty("homeAssistantAndroidRateLimitUrl").get()
 
-val versionName = project.version.toString()
+val versionName = providers.environmentVariable("FORK_VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
+    ?: project.version.toString()
 val versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
 
 android {

@@ -211,6 +211,7 @@ jobs:
     if: ${{ inputs.publish == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # contents: write to create the release and upload the APK/tag.
     permissions:
       contents: write
     steps:
