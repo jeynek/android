@@ -146,6 +146,14 @@ jobs:
             -storepass:env KEYSTORE_PASSWORD -alias "${KEYSTORE_ALIAS}" >/dev/null 2>&1
           echo "KEYSTORE_PATH=${keystore}" >> "${GITHUB_ENV}"
 
+      - name: Hide fork release tags from Reckon
+        # Fork tags like 2026.11.1-jeynek.1 are unknown to Reckon's stage list and
+        # make it compute an already-released target version. The real version name
+        # comes from FORK_VERSION_NAME below, so drop these tags locally only.
+        run: |
+          set -euo pipefail
+          git tag --list '*-jeynek.*' | xargs -r -n1 git tag -d
+
       - name: Build signed full release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
